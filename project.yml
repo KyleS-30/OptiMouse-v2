@@ -15,5 +15,6 @@ targets:
         SWIFT_VERSION: "5.9"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSCameraUsageDescription: "OptiMouse uses the rear camera to track surface movement."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "OptiMouse sends UDP cursor, click, and scroll packets over your local hotspot or network."
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait"
