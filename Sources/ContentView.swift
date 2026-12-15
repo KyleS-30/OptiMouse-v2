@@ -3,7 +3,7 @@ import Network
 import SwiftUI
 import UIKit
 import Vision
- 
+
 // MARK: - UDP Client
 
 final class UDPClient {
@@ -71,6 +71,7 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
     var flipX = false
     var flipY = false
     var sensitivity: Double = 1.4
+    var acceleration: Double = 0.35 // 0.0 = linear, higher = faster flicks
     var deadzone: Double = 0.0012
     var smoothing: Double = 0.28
 
@@ -260,12 +261,11 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                 let width = Double(CVPixelBufferGetWidth(pixelBuffer))
                 let height = Double(CVPixelBufferGetHeight(pixelBuffer))
 
-                // Map sensor translation to screen-aligned (screenX, screenY) axes
                 let normX = Double(obs.alignmentTransform.tx) / max(width, 1.0)
                 let normY = Double(obs.alignmentTransform.ty) / max(height, 1.0)
 
-                // Swap/align sensor axes for portrait rear-camera orientation
-                var screenDX = normY
+                // Match screen horizontal (X) and vertical (Y) axes to portrait phone motion
+                var screenDX = -normY
                 var screenDY = -normX
 
                 if flipX { screenDX = -screenDX }
@@ -291,7 +291,9 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                     self.trackedPoints = shifted
                 }
 
-                let scale = 1100.0 * sensitivity
+                // Pointer acceleration: boosts faster motion relative to slow, precise movement
+                let speedFactor = 1.0 + acceleration * min(mag * 45.0, 2.5)
+                let scale = 1100.0 * sensitivity * speedFactor
                 let rawMoveX = filteredDX * scale
                 let rawMoveY = filteredDY * scale
 
@@ -359,6 +361,7 @@ struct ContentView: View {
     @AppStorage("flipX") private var flipX = false
     @AppStorage("flipY") private var flipY = false
     @AppStorage("sensitivity") private var sensitivity = 1.4
+    @AppStorage("acceleration") private var acceleration = 0.35
 
     @State private var lastScrollDrag: CGFloat = 0
 
@@ -398,6 +401,7 @@ struct ContentView: View {
                     tracker.flipX = flipX
                     tracker.flipY = flipY
                     tracker.sensitivity = sensitivity
+                    tracker.acceleration = acceleration
                     if tracker.isConnected {
                         tracker.disconnectUDP()
                     } else {
@@ -423,17 +427,22 @@ struct ContentView: View {
             .onChange(of: flipX) { _, v in tracker.flipX = v }
             .onChange(of: flipY) { _, v in tracker.flipY = v }
 
-            VStack(alignment: .leading) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text("Sensitivity: \(sensitivity, specifier: "%.1f")x")
                     .font(.caption)
                 Slider(value: $sensitivity, in: 0.4...3.0, step: 0.1)
                     .onChange(of: sensitivity) { _, v in tracker.sensitivity = v }
+
+                Text("Acceleration: \(acceleration, specifier: "%.2f")")
+                    .font(.caption)
+                Slider(value: $acceleration, in: 0.0...1.5, step: 0.05)
+                    .onChange(of: acceleration) { _, v in tracker.acceleration = v }
             }
 
             // Live Camera Feed + Multi-Point Overlay
             ZStack {
                 CameraPreviewView(session: tracker.session)
-                    .frame(height: 150)
+                    .frame(height: 140)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
 
                 GeometryReader { geo in
@@ -447,13 +456,13 @@ struct ContentView: View {
                             )
                     }
                 }
-                .frame(height: 150)
+                .frame(height: 140)
             }
 
             // Dedicated Scroll Pad
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color(.tertiarySystemFill))
-                .frame(height: 80)
+                .frame(height: 75)
                 .overlay(Text("Drag Vertically to Scroll").font(.footnote).foregroundStyle(.secondary))
                 .gesture(
                     DragGesture()
@@ -475,13 +484,13 @@ struct ContentView: View {
                     tracker.sendClick("LEFT")
                 }
                 .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity, minHeight: 52)
+                .frame(maxWidth: .infinity, minHeight: 50)
 
                 Button("Right Click") {
                     tracker.sendClick("RIGHT")
                 }
                 .buttonStyle(.bordered)
-                .frame(maxWidth: .infinity, minHeight: 52)
+                .frame(maxWidth: .infinity, minHeight: 50)
             }
         }
         .padding()
@@ -492,6 +501,7 @@ struct ContentView: View {
             tracker.flipX = flipX
             tracker.flipY = flipY
             tracker.sensitivity = sensitivity
+            tracker.acceleration = acceleration
             tracker.startSession()
         }
     }
