@@ -30,31 +30,59 @@ final class UDPClient {
     }
 }
 
+// MARK: - Camera Preview View
+
+struct CameraPreviewView: UIViewRepresentable {
+    let session: AVCaptureSession
+
+    func makeUIView(context: Context) -> PreviewUIView {
+        let view = PreviewUIView()
+        view.previewLayer.session = session
+        view.previewLayer.videoGravity = .resizeAspectFill
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {
+        uiView.previewLayer.session = session
+        if let conn = uiView.previewLayer.connection, conn.isVideoRotationAngleSupported(90) {
+            conn.videoRotationAngle = 90
+        }
+    }
+
+    final class PreviewUIView: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    }
+}
+
 // MARK: - Multi-Point Optical Tracker
 
 final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var isConnected = false
     @Published var statusText = "Disconnected"
-    @Published var trackedPoints: [CGPoint] = [] // Normalized (0...1) overlay points
+    @Published var trackedPoints: [CGPoint] = [] // Screen-space (0...1) overlay points
+    @Published var isTorchOn = false
+
+    let session = AVCaptureSession()
 
     var hostIP = "172.20.10.2"
     var port: UInt16 = 5005
     var useUltraWide = false
-    var flipX = true
-    var flipY = true
+    var flipX = false
+    var flipY = false
     var sensitivity: Double = 1.4
-    var deadzone: Double = 0.0018
-    var smoothing: Double = 0.35
+    var deadzone: Double = 0.0012
+    var smoothing: Double = 0.28
 
     private let udp = UDPClient()
-    private let session = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "optimouse.camera.queue")
-    private var pingTimer: Timer?
+    private let sequenceHandler = VNSequenceRequestHandler()
 
     private var previousPixelBuffer: CVPixelBuffer?
     private var currentPoints: [CGPoint] = []
     private var smoothDX: Double = 0
     private var smoothDY: Double = 0
+    private var activeDevice: AVCaptureDevice?
 
     func startSession() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -77,7 +105,31 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         useUltraWide = ultraWide
         previousPixelBuffer = nil
         currentPoints = []
+        smoothDX = 0
+        smoothDY = 0
         configureSession(ultraWide: ultraWide)
+    }
+
+    func toggleTorch() {
+        videoQueue.async {
+            guard let device = self.activeDevice, device.hasTorch else { return }
+            let nextState = !device.isTorchActive
+            do {
+                try device.lockForConfiguration()
+                if nextState {
+                    try device.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
+                } else {
+                    device.torchMode = .off
+                }
+                device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self.isTorchOn = nextState
+                }
+                self.triggerHaptic(.light)
+            } catch {
+                // Ignore torch lock errors
+            }
+        }
     }
 
     private func configureSession(ultraWide: Bool) {
@@ -94,12 +146,15 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                   let input = try? AVCaptureDeviceInput(device: device),
                   self.session.canAddInput(input) else {
                 DispatchQueue.main.async {
+                    self.activeDevice = nil
+                    self.isTorchOn = false
                     self.statusText = "Selected camera lens unavailable"
                 }
                 self.session.commitConfiguration()
                 return
             }
 
+            self.activeDevice = device
             self.session.addInput(input)
 
             let output = AVCaptureVideoDataOutput()
@@ -116,7 +171,14 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                 self.session.addOutput(output)
             }
 
+            if let conn = output.connection(with: .video), conn.isVideoRotationAngleSupported(90) {
+                conn.videoRotationAngle = 90
+            }
+
             self.session.commitConfiguration()
+            DispatchQueue.main.async {
+                self.isTorchOn = false
+            }
             if !self.session.isRunning {
                 self.session.startRunning()
             }
@@ -128,25 +190,13 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         isConnected = true
         statusText = "Connected \(hostIP):\(port)"
         triggerHaptic(.medium)
-        udp.send("PING")
-        startPing()
     }
 
     func disconnectUDP() {
-        pingTimer?.invalidate()
-        pingTimer = nil
         udp.disconnect()
         isConnected = false
         statusText = "Disconnected"
         triggerHaptic(.light)
-    }
-
-    private func startPing() {
-        pingTimer?.invalidate()
-        pingTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self, self.isConnected else { return }
-            self.udp.send("PING")
-        }
     }
 
     func sendClick(_ button: String) {
@@ -169,7 +219,7 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         }
     }
 
-    // Build a 4x4 grid of tracking anchors inside the central 60% of the frame (avoids wide-lens edge warp)
+    // Build a 4x4 grid of tracking anchors inside the central 60% of the preview (avoids wide-lens edge warp)
     private func seedGridPoints() -> [CGPoint] {
         var pts: [CGPoint] = []
         let cols = 4
@@ -203,20 +253,32 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         }
 
         let request = VNTranslationalImageRegistrationRequest(targetedCVPixelBuffer: pixelBuffer)
-        let handler = VNSequenceRequestHandler()
 
         do {
-            try handler.perform([request], on: prevBuffer)
+            try sequenceHandler.perform([request], on: prevBuffer)
             if let obs = request.results?.first as? VNImageTranslationAlignmentObservation {
                 let width = Double(CVPixelBufferGetWidth(pixelBuffer))
                 let height = Double(CVPixelBufferGetHeight(pixelBuffer))
-                let tx = Double(obs.alignmentTransform.tx) / max(width, 1.0)
-                let ty = Double(obs.alignmentTransform.ty) / max(height, 1.0)
+
+                // Map sensor translation to screen-aligned (screenX, screenY) axes
+                let normX = Double(obs.alignmentTransform.tx) / max(width, 1.0)
+                let normY = Double(obs.alignmentTransform.ty) / max(height, 1.0)
+
+                // Swap/align sensor axes for portrait rear-camera orientation
+                var screenDX = normY
+                var screenDY = -normX
+
+                if flipX { screenDX = -screenDX }
+                if flipY { screenDY = -screenDY }
+
+                let mag = hypot(screenDX, screenDY)
+                let filteredDX = mag >= deadzone ? screenDX : 0.0
+                let filteredDY = mag >= deadzone ? screenDY : 0.0
 
                 var shifted: [CGPoint] = []
                 for pt in currentPoints {
-                    var nx = pt.x + tx
-                    var ny = pt.y + ty
+                    var nx = pt.x + filteredDX * 2.5
+                    var ny = pt.y + filteredDY * 2.5
                     if nx < 0.12 || nx > 0.88 || ny < 0.12 || ny > 0.88 {
                         nx = min(max(0.20 + Double.random(in: 0...0.60), 0.2), 0.8)
                         ny = min(max(0.20 + Double.random(in: 0...0.60), 0.2), 0.8)
@@ -229,21 +291,19 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                     self.trackedPoints = shifted
                 }
 
-                let mag = hypot(tx, ty)
-                var dx = mag >= deadzone ? tx : 0.0
-                var dy = mag >= deadzone ? ty : 0.0
-
-                if flipX { dx = -dx }
-                if flipY { dy = -dy }
-
-                let scale = 900.0 * sensitivity
-                let rawMoveX = dx * scale
-                let rawMoveY = dy * scale
+                let scale = 1100.0 * sensitivity
+                let rawMoveX = filteredDX * scale
+                let rawMoveY = filteredDY * scale
 
                 smoothDX = smoothing * rawMoveX + (1.0 - smoothing) * smoothDX
                 smoothDY = smoothing * rawMoveY + (1.0 - smoothing) * smoothDY
 
-                if isConnected && (abs(smoothDX) >= 0.4 || abs(smoothDY) >= 0.4) {
+                if abs(filteredDX) == 0 && abs(filteredDY) == 0 {
+                    smoothDX *= 0.5
+                    smoothDY *= 0.5
+                }
+
+                if isConnected && (abs(smoothDX) >= 0.35 || abs(smoothDY) >= 0.35) {
                     let sx = String(format: "%.2f", smoothDX)
                     let sy = String(format: "%.2f", smoothDY)
                     udp.send("MOVE:\(sx),\(sy)")
@@ -296,16 +356,25 @@ struct ContentView: View {
     @AppStorage("targetIP") private var targetIP = "172.20.10.2"
     @AppStorage("targetPort") private var targetPort = "5005"
     @AppStorage("useUltraWide") private var useUltraWide = false
-    @AppStorage("flipX") private var flipX = true
-    @AppStorage("flipY") private var flipY = true
+    @AppStorage("flipX") private var flipX = false
+    @AppStorage("flipY") private var flipY = false
     @AppStorage("sensitivity") private var sensitivity = 1.4
 
     @State private var lastScrollDrag: CGFloat = 0
 
     var body: some View {
-        VStack(spacing: 14) {
-            Text("OptiMouse v2")
-                .font(.title2.bold())
+        VStack(spacing: 12) {
+            HStack {
+                Text("OptiMouse v2")
+                    .font(.title2.bold())
+                Spacer()
+                Button {
+                    tracker.toggleTorch()
+                } label: {
+                    Label(tracker.isTorchOn ? "Light On" : "Light", systemImage: tracker.isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                }
+                .buttonStyle(.bordered)
+            }
 
             Text(tracker.statusText)
                 .font(.subheadline)
@@ -361,11 +430,11 @@ struct ContentView: View {
                     .onChange(of: sensitivity) { _, v in tracker.sensitivity = v }
             }
 
-            // Multi-point tracking indicator box
+            // Live Camera Feed + Multi-Point Overlay
             ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(.secondarySystemBackground))
-                    .frame(height: 110)
+                CameraPreviewView(session: tracker.session)
+                    .frame(height: 150)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
 
                 GeometryReader { geo in
                     ForEach(Array(tracker.trackedPoints.enumerated()), id: \.offset) { _, pt in
@@ -374,17 +443,17 @@ struct ContentView: View {
                             .frame(width: 8, height: 8)
                             .position(
                                 x: pt.x * geo.size.width,
-                                y: (1.0 - pt.y) * geo.size.height
+                                y: pt.y * geo.size.height
                             )
                     }
                 }
-                .frame(height: 110)
+                .frame(height: 150)
             }
 
             // Dedicated Scroll Pad
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color(.tertiarySystemFill))
-                .frame(height: 90)
+                .frame(height: 80)
                 .overlay(Text("Drag Vertically to Scroll").font(.footnote).foregroundStyle(.secondary))
                 .gesture(
                     DragGesture()
@@ -406,13 +475,13 @@ struct ContentView: View {
                     tracker.sendClick("LEFT")
                 }
                 .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity, minHeight: 54)
+                .frame(maxWidth: .infinity, minHeight: 52)
 
                 Button("Right Click") {
                     tracker.sendClick("RIGHT")
                 }
                 .buttonStyle(.bordered)
-                .frame(maxWidth: .infinity, minHeight: 54)
+                .frame(maxWidth: .infinity, minHeight: 52)
             }
         }
         .padding()
