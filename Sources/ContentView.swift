@@ -1,429 +1,427 @@
-import SwiftUI
 import AVFoundation
-import CoreVideo
-import Vision
 import Network
-import CoreMotion
+import SwiftUI
 import UIKit
+import Vision
 
-struct ContentView: View {
-    @StateObject private var tracker = MouseTracker()
-    @AppStorage("savedIP") private var ipAddress: String = "172.20.10.2"
-    @AppStorage("savedSensitivity") private var sensitivity: Double = 1.25
-    @State private var flashlightEnabled: Bool = true
+// MARK: - UDP Client
 
-    var body: some View {
-        VStack(spacing: 12) {
-            Text("OptiMouse")
-                .font(.title2.bold())
-
-            HStack(spacing: 8) {
-                TextField("PC IPv4 Address", text: $ipAddress)
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.decimalPad)
-
-                Button("Connect") {
-                    tracker.connect(host: ipAddress, port: 5005)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
-            }
-            .padding(.horizontal)
-
-            ZStack {
-                CameraPreviewView(session: tracker.captureSession)
-                    .frame(height: 190)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14)
-                            .stroke(tracker.isLifted ? Color.orange : Color.cyan, lineWidth: 2)
-                    )
-
-                Circle()
-                    .stroke(Color.cyan.opacity(0.8), lineWidth: 1.5)
-                    .frame(width: 36, height: 36)
-
-                Circle()
-                    .fill(tracker.isLifted ? Color.orange : Color.green)
-                    .frame(width: 14, height: 14)
-                    .offset(
-                        x: CGFloat(max(-75, min(75, tracker.visualOffsetX * 8))),
-                        y: CGFloat(max(-75, min(75, tracker.visualOffsetY * 8)))
-                    )
-
-                VStack {
-                    Spacer()
-                    HStack {
-                        Text(String(format: "dX: %.1f  dY: %.1f", tracker.visualOffsetX, tracker.visualOffsetY))
-                        Spacer()
-                        Text("FPS: \(tracker.fps)")
-                    }
-                    .font(.caption.monospacedDigit().bold())
-                    .padding(6)
-                    .background(Color.black.opacity(0.65))
-                    .foregroundColor(.white)
-                    .cornerRadius(8)
-                    .padding(8)
-                }
-            }
-            .frame(height: 190)
-            .padding(.horizontal)
-
-            VStack(spacing: 8) {
-                Toggle("Rear Flashlight (Low Heat)", isOn: $flashlightEnabled)
-                    .onChange(of: flashlightEnabled) {
-                        tracker.setTorchEnabled(flashlightEnabled)
-                    }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("Speed")
-                        Spacer()
-                        Text(String(format: "%.2fx", sensitivity))
-                            .monospacedDigit()
-                    }
-                    .font(.subheadline)
-
-                    Slider(value: $sensitivity, in: 0.5...3.5, step: 0.05)
-                        .onChange(of: sensitivity) {
-                            tracker.sensitivity = sensitivity
-                        }
-                }
-            }
-            .padding(.horizontal)
-
-            HStack(spacing: 14) {
-                Button(action: { tracker.sendPacket("CLICK:LEFT") }) {
-                    Text("LEFT CLICK")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.blue.opacity(0.2))
-                        .cornerRadius(14)
-                }
-
-                Button(action: { tracker.sendPacket("CLICK:RIGHT") }) {
-                    Text("RIGHT CLICK")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.orange.opacity(0.2))
-                        .cornerRadius(14)
-                }
-            }
-            .padding(.horizontal)
-
-            Text(tracker.statusText)
-                .font(.footnote.bold())
-                .foregroundColor(tracker.statusColor)
-                .padding(.bottom, 6)
-        }
-        .padding(.top, 10)
-        .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
-            tracker.sensitivity = sensitivity
-            tracker.setTorchEnabled(flashlightEnabled)
-            tracker.start(host: ipAddress, port: 5005)
-        }
-        .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
-            tracker.stop()
-        }
-    }
-}
-
-struct CameraPreviewView: UIViewRepresentable {
-    let session: AVCaptureSession
-
-    func makeUIView(context: Context) -> VideoPreviewUIView {
-        let view = VideoPreviewUIView()
-        view.videoPreviewLayer.session = session
-        view.videoPreviewLayer.videoGravity = .resizeAspectFill
-        return view
-    }
-
-    func updateUIView(_ uiView: VideoPreviewUIView, context: Context) {
-        if uiView.videoPreviewLayer.session !== session {
-            uiView.videoPreviewLayer.session = session
-        }
-    }
-}
-
-final class VideoPreviewUIView: UIView {
-    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-    var videoPreviewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-}
-
-final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    @Published var statusText: String = "Starting..."
-    @Published var statusColor: Color = .yellow
-    @Published var visualOffsetX: Double = 0
-    @Published var visualOffsetY: Double = 0
-    @Published var isLifted: Bool = false
-    @Published var fps: Int = 0
-
-    var sensitivity: Double = 1.25
-    let captureSession = AVCaptureSession()
-
-    private let videoQueue = DispatchQueue(label: "optimouse.video.queue")
-    private let networkQueue = DispatchQueue(label: "optimouse.network.queue")
-    private let motionManager = CMMotionManager()
-    private let sequenceHandler = VNSequenceRequestHandler()
-
+final class UDPClient {
     private var connection: NWConnection?
-    private var heartbeatTimer: Timer?
-    private var previousPixelBuffer: CVPixelBuffer?
-    private var isConnected: Bool = false
-    private var isTorchEnabled: Bool = true
-    private var activeTarget: String = ""
-
-    private var smoothX: Double = 0
-    private var smoothY: Double = 0
-    private var accumX: Double = 0
-    private var accumY: Double = 0
-
-    private var frameCount: Int = 0
-    private var lastFpsTime: Date = Date()
-
-    func start(host: String, port: UInt16) {
-        setupMotion()
-        setupCamera()
-        connect(host: host, port: port)
-        startHeartbeat()
-    }
-
-    func stop() {
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = nil
-        motionManager.stopDeviceMotionUpdates()
-        if captureSession.isRunning {
-            captureSession.stopRunning()
-        }
-        applyTorch(on: false)
-        connection?.cancel()
-    }
-
-    private func startHeartbeat() {
-        DispatchQueue.main.async {
-            self.heartbeatTimer?.invalidate()
-            self.heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-                self?.sendPacket("PING")
-            }
-        }
-    }
-
-    func setTorchEnabled(_ enabled: Bool) {
-        isTorchEnabled = enabled
-        applyTorch(on: enabled && captureSession.isRunning)
-    }
+    private let queue = DispatchQueue(label: "optimouse.udp.queue")
 
     func connect(host: String, port: UInt16) {
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else {
-            updateStatus("Invalid IP or Port", color: .red)
-            return
-        }
-
         connection?.cancel()
-        isConnected = false
-        activeTarget = "\(trimmedHost):\(port)"
-        updateStatus("Connecting (\(activeTarget))...", color: .yellow)
-
-        let newConnection = NWConnection(host: NWEndpoint.Host(trimmedHost), port: nwPort, using: .udp)
-
-        newConnection.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
-            switch state {
-            case .ready:
-                self.isConnected = true
-                if !self.isLifted {
-                    self.updateStatus("Connected (\(self.activeTarget))", color: .green)
-                }
-            case .waiting(let error):
-                self.isConnected = false
-                self.updateStatus("Waiting: \(error.localizedDescription)", color: .yellow)
-            case .failed(let error):
-                self.isConnected = false
-                self.updateStatus("Failed: \(error.localizedDescription)", color: .red)
-            default:
-                break
-            }
-        }
-
-        connection = newConnection
-        newConnection.start(queue: networkQueue)
+        let nwHost = NWEndpoint.Host(host)
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let conn = NWConnection(host: nwHost, port: nwPort, using: .udp)
+        conn.start(queue: queue)
+        connection = conn
     }
 
-    func sendPacket(_ message: String) {
-        guard let connection = connection, isConnected else { return }
-        let payload = (message + "\n").data(using: .utf8) ?? Data()
-        connection.send(content: payload, completion: .contentProcessed { _ in })
+    func send(_ message: String) {
+        guard let connection, let data = (message + "\n").data(using: .utf8) else { return }
+        connection.send(content: data, completion: .contentProcessed { _ in })
     }
 
-    private func setupMotion() {
-        guard motionManager.isDeviceMotionAvailable else { return }
-        motionManager.deviceMotionUpdateInterval = 1.0 / 60.0
-        motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
-            guard let self = self, let m = motion else { return }
-            let g = m.gravity
-            let totalG = sqrt(g.x * g.x + g.y * g.y + g.z * g.z)
-            let liftedNow = abs(totalG - 1.0) > 0.75 || g.z > -0.45
+    func disconnect() {
+        connection?.cancel()
+        connection = nil
+    }
+}
 
-            if liftedNow != self.isLifted {
-                self.isLifted = liftedNow
-                if liftedNow {
-                    self.videoQueue.async {
-                        self.smoothX = 0
-                        self.smoothY = 0
-                        self.accumX = 0
-                        self.accumY = 0
-                        self.previousPixelBuffer = nil
+// MARK: - Multi-Point Optical Tracker
+
+final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    @Published var isConnected = false
+    @Published var statusText = "Disconnected"
+    @Published var trackedPoints: [CGPoint] = [] // Normalized (0...1) overlay points
+
+    var hostIP = "172.20.10.2"
+    var port: UInt16 = 5005
+    var useUltraWide = false
+    var flipX = true
+    var flipY = true
+    var sensitivity: Double = 1.4
+    var deadzone: Double = 0.0018
+    var smoothing: Double = 0.35
+
+    private let udp = UDPClient()
+    private let session = AVCaptureSession()
+    private let videoQueue = DispatchQueue(label: "optimouse.camera.queue")
+    private var pingTimer: Timer?
+
+    private var previousPixelBuffer: CVPixelBuffer?
+    private var currentPoints: [CGPoint] = []
+    private var smoothDX: Double = 0
+    private var smoothDY: Double = 0
+
+    func startSession() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configureSession(ultraWide: useUltraWide)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                if granted {
+                    DispatchQueue.main.async {
+                        self.configureSession(ultraWide: self.useUltraWide)
                     }
-                    self.updateVisuals(x: 0, y: 0)
-                    self.updateStatus("PAUSED (PHONE LIFTED)", color: .orange)
-                } else if self.isConnected {
-                    self.updateStatus("Connected (\(self.activeTarget))", color: .green)
                 }
             }
+        default:
+            statusText = "Camera access denied"
         }
     }
 
-    private func setupCamera() {
-        guard captureSession.inputs.isEmpty else {
-            if !captureSession.isRunning {
-                videoQueue.async {
-                    self.captureSession.startRunning()
-                    DispatchQueue.main.async { self.applyTorch(on: self.isTorchEnabled) }
-                }
-            }
-            return
-        }
+    func switchLens(ultraWide: Bool) {
+        useUltraWide = ultraWide
+        previousPixelBuffer = nil
+        currentPoints = []
+        configureSession(ultraWide: ultraWide)
+    }
 
-        captureSession.beginConfiguration()
-        captureSession.sessionPreset = .vga640x480
-
-        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-              let input = try? AVCaptureDeviceInput(device: camera),
-              captureSession.canAddInput(input) else {
-            captureSession.commitConfiguration()
-            updateStatus("Camera Unavailable", color: .red)
-            return
-        }
-
-        captureSession.addInput(input)
-
-        if (try? camera.lockForConfiguration()) != nil {
-            if camera.isFocusModeSupported(.continuousAutoFocus) {
-                camera.focusMode = .continuousAutoFocus
-            }
-            if camera.isExposureModeSupported(.continuousAutoExposure) {
-                camera.exposureMode = .continuousAutoExposure
-            }
-            camera.unlockForConfiguration()
-        }
-
-        let output = AVCaptureVideoDataOutput()
-        output.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-        ]
-        output.alwaysDiscardsLateVideoFrames = true
-        output.setSampleBufferDelegate(self, queue: videoQueue)
-
-        if captureSession.canAddOutput(output) {
-            captureSession.addOutput(output)
-        }
-
-        captureSession.commitConfiguration()
-
+    private func configureSession(ultraWide: Bool) {
         videoQueue.async {
-            self.captureSession.startRunning()
-            DispatchQueue.main.async { self.applyTorch(on: self.isTorchEnabled) }
-        }
-    }
+            self.session.beginConfiguration()
+            self.session.sessionPreset = .vga640x480
 
-    private func applyTorch(on: Bool) {
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-              device.hasTorch else { return }
-        if (try? device.lockForConfiguration()) != nil {
-            if on {
-                try? device.setTorchModeOn(level: 0.08)
-            } else {
-                device.torchMode = .off
+            for input in self.session.inputs {
+                self.session.removeInput(input)
             }
-            device.unlockForConfiguration()
-        }
-    }
 
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        frameCount += 1
-        let now = Date()
-        if now.timeIntervalSince(lastFpsTime) >= 1.0 {
-            let currentFps = frameCount
-            frameCount = 0
-            lastFpsTime = now
-            DispatchQueue.main.async { self.fps = currentFps }
-        }
-
-        guard !isLifted,
-              let currentBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-            previousPixelBuffer = nil
-            return
-        }
-
-        guard let prevBuffer = previousPixelBuffer else {
-            previousPixelBuffer = currentBuffer
-            return
-        }
-
-        let request = VNTranslationalImageRegistrationRequest(targetedCVPixelBuffer: currentBuffer)
-        do {
-            try sequenceHandler.perform([request], on: prevBuffer)
-            previousPixelBuffer = currentBuffer
-
-            guard let observation = request.results?.first as? VNImageTranslationAlignmentObservation else {
+            let deviceType: AVCaptureDevice.DeviceType = ultraWide ? .builtInUltraWideCamera : .builtInWideAngleCamera
+            guard let device = AVCaptureDevice.default(deviceType, for: .video, position: .back),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  self.session.canAddInput(input) else {
+                DispatchQueue.main.async {
+                    self.statusText = "Selected camera lens unavailable"
+                }
+                self.session.commitConfiguration()
                 return
             }
 
-            let rawX = -Double(observation.alignmentTransform.ty)
-            let rawY = -Double(observation.alignmentTransform.tx)
+            self.session.addInput(input)
 
-            let alpha = 0.25
-            smoothX = alpha * rawX + (1.0 - alpha) * smoothX
-            smoothY = alpha * rawY + (1.0 - alpha) * smoothY
+            let output = AVCaptureVideoDataOutput()
+            output.alwaysDiscardsLateVideoFrames = true
+            output.videoSettings = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            ]
+            output.setSampleBufferDelegate(self, queue: self.videoQueue)
 
-            let deadzone = 0.25
-            let filteredX = abs(smoothX) < deadzone ? 0 : smoothX
-            let filteredY = abs(smoothY) < deadzone ? 0 : smoothY
+            for oldOut in self.session.outputs {
+                self.session.removeOutput(oldOut)
+            }
+            if self.session.canAddOutput(output) {
+                self.session.addOutput(output)
+            }
 
-            updateVisuals(x: filteredX, y: filteredY)
+            self.session.commitConfiguration()
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+        }
+    }
 
-            guard isConnected else { return }
+    func connectUDP() {
+        udp.connect(host: hostIP.trimmingCharacters(in: .whitespaces), port: port)
+        isConnected = true
+        statusText = "Connected \(hostIP):\(port)"
+        triggerHaptic(.medium)
+        udp.send("PING")
+        startPing()
+    }
 
-            accumX += filteredX * sensitivity
-            accumY += filteredY * sensitivity
+    func disconnectUDP() {
+        pingTimer?.invalidate()
+        pingTimer = nil
+        udp.disconnect()
+        isConnected = false
+        statusText = "Disconnected"
+        triggerHaptic(.light)
+    }
 
-            let dx = Int(accumX.rounded(.towardZero))
-            let dy = Int(accumY.rounded(.towardZero))
+    private func startPing() {
+        pingTimer?.invalidate()
+        pingTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self, self.isConnected else { return }
+            self.udp.send("PING")
+        }
+    }
 
-            if dx != 0 || dy != 0 {
-                accumX -= Double(dx)
-                accumY -= Double(dy)
-                sendPacket("MOVE:\(dx),\(dy)")
+    func sendClick(_ button: String) {
+        triggerHaptic(.medium)
+        udp.send("CLICK:\(button)")
+    }
+
+    func sendScroll(dx: Double, dy: Double) {
+        triggerHaptic(.soft)
+        let fmtX = String(format: "%.2f", dx)
+        let fmtY = String(format: "%.2f", dy)
+        udp.send("SCROLL:\(fmtX),\(fmtY)")
+    }
+
+    private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        DispatchQueue.main.async {
+            let gen = UIImpactFeedbackGenerator(style: style)
+            gen.prepare()
+            gen.impactOccurred()
+        }
+    }
+
+    // Build a 4x4 grid of tracking anchors inside the central 60% of the frame (avoids wide-lens edge warp)
+    private func seedGridPoints() -> [CGPoint] {
+        var pts: [CGPoint] = []
+        let cols = 4
+        let rows = 4
+        let minCoord = 0.20
+        let span = 0.60
+        for r in 0..<rows {
+            for c in 0..<cols {
+                let x = minCoord + span * (Double(c) / Double(cols - 1))
+                let y = minCoord + span * (Double(r) / Double(rows - 1))
+                pts.append(CGPoint(x: x, y: y))
+            }
+        }
+        return pts
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        if currentPoints.isEmpty {
+            currentPoints = seedGridPoints()
+        }
+
+        guard let prevBuffer = previousPixelBuffer else {
+            previousPixelBuffer = copyPixelBuffer(pixelBuffer)
+            return
+        }
+
+        let request = VNTranslationalImageRegistrationRequest(targetedCVPixelBuffer: pixelBuffer)
+        let handler = VNSequenceRequestHandler()
+
+        do {
+            try handler.perform([request], on: prevBuffer)
+            if let obs = request.results?.first as? VNImageTranslationAlignmentObservation {
+                let tx = Double(obs.alignmentTransform.tx)
+                let ty = Double(obs.alignmentTransform.ty)
+
+                var shifted: [CGPoint] = []
+                for pt in currentPoints {
+                    var nx = pt.x + tx
+                    var ny = pt.y + ty
+                    if nx < 0.12 || nx > 0.88 || ny < 0.12 || ny > 0.88 {
+                        nx = min(max(0.20 + Double.random(in: 0...0.60), 0.2), 0.8)
+                        ny = min(max(0.20 + Double.random(in: 0...0.60), 0.2), 0.8)
+                    }
+                    shifted.append(CGPoint(x: nx, y: ny))
+                }
+                currentPoints = shifted
+
+                DispatchQueue.main.async {
+                    self.trackedPoints = shifted
+                }
+
+                let mag = hypot(tx, ty)
+                var dx = mag >= deadzone ? tx : 0.0
+                var dy = mag >= deadzone ? ty : 0.0
+
+                if flipX { dx = -dx }
+                if flipY { dy = -dy }
+
+                let scale = 900.0 * sensitivity
+                let rawMoveX = dx * scale
+                let rawMoveY = dy * scale
+
+                smoothDX = smoothing * rawMoveX + (1.0 - smoothing) * smoothDX
+                smoothDY = smoothing * rawMoveY + (1.0 - smoothing) * smoothDY
+
+                if isConnected && (abs(smoothDX) >= 0.4 || abs(smoothDY) >= 0.4) {
+                    let sx = String(format: "%.2f", smoothDX)
+                    let sy = String(format: "%.2f", smoothDY)
+                    udp.send("MOVE:\(sx),\(sy)")
+                }
             }
         } catch {
-            previousPixelBuffer = currentBuffer
+            // Skip frame if registration fails on low-texture surfaces
         }
+
+        previousPixelBuffer = copyPixelBuffer(pixelBuffer)
     }
 
-    private func updateVisuals(x: Double, y: Double) {
-        DispatchQueue.main.async {
-            self.visualOffsetX = x
-            self.visualOffsetY = y
+    private func copyPixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+        let width = CVPixelBufferGetWidth(source)
+        let height = CVPixelBufferGetHeight(source)
+        let format = CVPixelBufferGetPixelFormatType(source)
+        var copy: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            format,
+            nil,
+            &copy
+        )
+        guard status == kCVReturnSuccess, let dst = copy else { return nil }
+        CVPixelBufferLockBaseAddress(source, .readOnly)
+        CVPixelBufferLockBaseAddress(dst, [])
+        let planeCount = CVPixelBufferGetPlaneCount(source)
+        if planeCount > 0 {
+            for p in 0..<planeCount {
+                if let srcBase = CVPixelBufferGetBaseAddressOfPlane(source, p),
+                   let dstBase = CVPixelBufferGetBaseAddressOfPlane(dst, p) {
+                    let bpr = CVPixelBufferGetBytesPerRowOfPlane(source, p)
+                    let h = CVPixelBufferGetHeightOfPlane(source, p)
+                    memcpy(dstBase, srcBase, bpr * h)
+                }
+            }
         }
+        CVPixelBufferUnlockBaseAddress(dst, [])
+        CVPixelBufferUnlockBaseAddress(source, .readOnly)
+        return dst
     }
+}
 
-    private func updateStatus(_ text: String, color: Color) {
-        DispatchQueue.main.async {
-            self.statusText = text
-            self.statusColor = color
+// MARK: - SwiftUI Interface
+
+struct ContentView: View {
+    @StateObject private var tracker = OpticalMouseTracker()
+    @AppStorage("targetIP") private var targetIP = "172.20.10.2"
+    @AppStorage("targetPort") private var targetPort = "5005"
+    @AppStorage("useUltraWide") private var useUltraWide = false
+    @AppStorage("flipX") private var flipX = true
+    @AppStorage("flipY") private var flipY = true
+    @AppStorage("sensitivity") private var sensitivity = 1.4
+
+    @State private var lastScrollDrag: CGFloat = 0
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("OptiMouse v2")
+                .font(.title2.bold())
+
+            Text(tracker.statusText)
+                .font(.subheadline)
+                .foregroundStyle(tracker.isConnected ? .green : .secondary)
+
+            HStack {
+                TextField("Target IP", text: $targetIP)
+                    .textFieldStyle(.roundedBorder)
+                    .keyboardType(.decimalPad)
+                TextField("Port", text: $targetPort)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 80)
+                    .keyboardType(.numberPad)
+            }
+
+            HStack(spacing: 12) {
+                Button(tracker.isConnected ? "Disconnect" : "Connect") {
+                    tracker.hostIP = targetIP
+                    tracker.port = UInt16(targetPort) ?? 5005
+                    tracker.useUltraWide = useUltraWide
+                    tracker.flipX = flipX
+                    tracker.flipY = flipY
+                    tracker.sensitivity = sensitivity
+                    if tracker.isConnected {
+                        tracker.disconnectUDP()
+                    } else {
+                        tracker.connectUDP()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+
+                Picker("Lens", selection: $useUltraWide) {
+                    Text("1x Main").tag(false)
+                    Text("0.5x Ultra Wide").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: useUltraWide) { _, newValue in
+                    tracker.switchLens(ultraWide: newValue)
+                }
+            }
+
+            HStack(spacing: 16) {
+                Toggle("Flip X", isOn: $flipX)
+                Toggle("Flip Y", isOn: $flipY)
+            }
+            .onChange(of: flipX) { _, v in tracker.flipX = v }
+            .onChange(of: flipY) { _, v in tracker.flipY = v }
+
+            VStack(alignment: .leading) {
+                Text("Sensitivity: \(sensitivity, specifier: "%.1f")x")
+                    .font(.caption)
+                Slider(value: $sensitivity, in: 0.4...3.0, step: 0.1)
+                    .onChange(of: sensitivity) { _, v in tracker.sensitivity = v }
+            }
+
+            // Multi-point tracking indicator box
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(.secondarySystemBackground))
+                    .frame(height: 110)
+
+                GeometryReader { geo in
+                    ForEach(Array(tracker.trackedPoints.enumerated()), id: \.offset) { _, pt in
+                        Circle()
+                            .fill(.green)
+                            .frame(width: 8, height: 8)
+                            .position(
+                                x: pt.x * geo.size.width,
+                                y: (1.0 - pt.y) * geo.size.height
+                            )
+                    }
+                }
+                .frame(height: 110)
+            }
+
+            // Dedicated Scroll Pad
+            RoundedRectangle(cornerRadius: 12)
+                .fill(Color(.tertiarySystemFill))
+                .frame(height: 90)
+                .overlay(Text("Drag Vertically to Scroll").font(.footnote).foregroundStyle(.secondary))
+                .gesture(
+                    DragGesture()
+                        .onChanged { value in
+                            let delta = value.translation.height - lastScrollDrag
+                            lastScrollDrag = value.translation.height
+                            let scrollSteps = Double(delta) / 14.0
+                            if abs(scrollSteps) >= 0.25 {
+                                tracker.sendScroll(dx: 0, dy: scrollSteps)
+                            }
+                        }
+                        .onEnded { _ in
+                            lastScrollDrag = 0
+                        }
+                )
+
+            HStack(spacing: 16) {
+                Button("Left Click") {
+                    tracker.sendClick("LEFT")
+                }
+                .buttonStyle(.borderedProminent)
+                .frame(maxWidth: .infinity, minHeight: 54)
+
+                Button("Right Click") {
+                    tracker.sendClick("RIGHT")
+                }
+                .buttonStyle(.bordered)
+                .frame(maxWidth: .infinity, minHeight: 54)
+            }
+        }
+        .padding()
+        .onAppear {
+            tracker.hostIP = targetIP
+            tracker.port = UInt16(targetPort) ?? 5005
+            tracker.useUltraWide = useUltraWide
+            tracker.flipX = flipX
+            tracker.flipY = flipY
+            tracker.sensitivity = sensitivity
+            tracker.startSession()
         }
     }
 }
