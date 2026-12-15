@@ -208,8 +208,10 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         do {
             try handler.perform([request], on: prevBuffer)
             if let obs = request.results?.first as? VNImageTranslationAlignmentObservation {
-                let tx = Double(obs.alignmentTransform.tx)
-                let ty = Double(obs.alignmentTransform.ty)
+                let width = Double(CVPixelBufferGetWidth(pixelBuffer))
+                let height = Double(CVPixelBufferGetHeight(pixelBuffer))
+                let tx = Double(obs.alignmentTransform.tx) / max(width, 1.0)
+                let ty = Double(obs.alignmentTransform.ty) / max(height, 1.0)
 
                 var shifted: [CGPoint] = []
                 for pt in currentPoints {
