@@ -30,36 +30,64 @@ final class UDPClient {
     }
 }
 
-// MARK: - Stabilized Optical Tracker
+// MARK: - Settings Camera Preview
+
+struct SettingsCameraPreview: UIViewRepresentable {
+    let session: AVCaptureSession
+
+    func makeUIView(context: Context) -> PreviewUIView {
+        let view = PreviewUIView()
+        view.previewLayer.session = session
+        view.previewLayer.videoGravity = .resizeAspectFill
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {
+        uiView.previewLayer.session = session
+        if let conn = uiView.previewLayer.connection, conn.isVideoRotationAngleSupported(90) {
+            conn.videoRotationAngle = 90
+        }
+    }
+
+    final class PreviewUIView: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    }
+}
+
+// MARK: - Optical Mouse Tracker
 
 final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var isConnected = false
     @Published var statusText = "Disconnected"
-    @Published var activeFPS: Double = 60
+    @Published var activeFPS: Int = 60
     @Published var isTorchOn = false
+    @Published var lastDeltaText = "dx: 0.00  dy: 0.00"
 
-    private let session = AVCaptureSession()
+    let session = AVCaptureSession()
 
     var hostIP = "172.20.10.2"
     var port: UInt16 = 5005
+    var targetFPS: Int = 60
     var useUltraWide = true
     var flipX = false
     var flipY = false
-    var sensitivity: Double = 1.4
-    var acceleration: Double = 0.45
-    var deadzone: Double = 0.0015
+    var sensitivity: Double = 1.6
+    var acceleration: Double = 1.4
+    var smoothing: Double = 0.50
+    var deadzone: Double = 0.0005
+    var scrollSpeed: Double = 1.0
 
     private let udp = UDPClient()
     private let videoQueue = DispatchQueue(label: "optimouse.camera.queue", qos: .userInteractive)
     private let sequenceHandler = VNSequenceRequestHandler()
     private let wheelDetentGenerator = UISelectionFeedbackGenerator()
 
-    // 70% central ROI balances speed with enough surface texture to prevent frame bounce
-    private let trackingROI = CGRect(x: 0.15, y: 0.15, width: 0.70, height: 0.70)
-
     private var previousPixelBuffer: CVPixelBuffer?
     private var smoothDX: Double = 0
     private var smoothDY: Double = 0
+    private var remainderX: Double = 0
+    private var remainderY: Double = 0
     private var activeDevice: AVCaptureDevice?
     private var lastFrameTimestamp: CFTimeInterval = 0
 
@@ -69,12 +97,12 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            configureSession(ultraWide: useUltraWide)
+            configureSession(ultraWide: useUltraWide, fps: targetFPS)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { granted in
                 if granted {
                     DispatchQueue.main.async {
-                        self.configureSession(ultraWide: self.useUltraWide)
+                        self.configureSession(ultraWide: self.useUltraWide, fps: self.targetFPS)
                     }
                 }
             }
@@ -83,13 +111,16 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         }
     }
 
-    func switchLens(ultraWide: Bool) {
+    func reconfigureCamera(ultraWide: Bool, fps: Int) {
         useUltraWide = ultraWide
+        targetFPS = fps
         previousPixelBuffer = nil
         smoothDX = 0
         smoothDY = 0
+        remainderX = 0
+        remainderY = 0
         lastFrameTimestamp = 0
-        configureSession(ultraWide: ultraWide)
+        configureSession(ultraWide: ultraWide, fps: fps)
     }
 
     func toggleTorch() {
@@ -114,60 +145,53 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         }
     }
 
-    private func configureHighSpeedFormat(for device: AVCaptureDevice) -> Double {
-        var bestFormat: AVCaptureDevice.Format?
-        var bestFPS: Double = 30.0
+    private func applyFrameRate(for device: AVCaptureDevice, requestedFPS: Int) -> Int {
+        let desired = Double(requestedFPS)
+        var chosenFormat: AVCaptureDevice.Format?
+        var bestMatchFPS: Double = 30.0
 
         for format in device.formats {
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dims.width <= 1920 else { continue }
             for range in format.videoSupportedFrameRateRanges {
-                if range.maxFrameRate > bestFPS {
-                    bestFPS = range.maxFrameRate
-                    bestFormat = format
-                } else if range.maxFrameRate == bestFPS, let current = bestFormat {
-                    let currentDims = CMVideoFormatDescriptionGetDimensions(current.formatDescription)
-                    if dims.width < currentDims.width {
-                        bestFormat = format
-                    }
+                if range.minFrameRate <= desired && desired <= range.maxFrameRate {
+                    chosenFormat = format
+                    bestMatchFPS = desired
+                    break
+                }
+                if range.maxFrameRate > bestMatchFPS {
+                    chosenFormat = format
+                    bestMatchFPS = min(range.maxFrameRate, desired)
                 }
             }
+            if bestMatchFPS == desired { break }
         }
 
-        let targetFPS = min(bestFPS, 120.0)
+        let finalFPS = Int(round(bestMatchFPS))
 
         do {
             try device.lockForConfiguration()
-            if let bestFormat {
-                device.activeFormat = bestFormat
-                let frameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
-                device.activeVideoMinFrameDuration = frameDuration
-                device.activeVideoMaxFrameDuration = frameDuration
+            if let chosenFormat {
+                device.activeFormat = chosenFormat
+                let duration = CMTime(value: 1, timescale: CMTimeScale(finalFPS))
+                device.activeVideoMinFrameDuration = duration
+                device.activeVideoMaxFrameDuration = duration
             }
-
-            let minExposure = device.activeFormat.minExposureDuration
-            let maxExposure = device.activeFormat.maxExposureDuration
-            let desiredShutter = CMTime(value: 1, timescale: 240)
-            let clampedShutter = CMTimeClampToRange(
-                desiredShutter,
-                range: CMTimeRange(start: minExposure, end: maxExposure)
-            )
-            if device.isExposureModeSupported(.custom) {
-                device.setExposureModeCustom(duration: clampedShutter, iso: AVCaptureDevice.currentISO, completionHandler: nil)
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
             }
-
-            if device.isFocusModeSupported(.locked) {
-                device.focusMode = .locked
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
             }
             device.unlockForConfiguration()
         } catch {
-            // Fallback to default format if locked configuration is unsupported
+            // Keep existing configuration if format lock fails
         }
 
-        return targetFPS
+        return finalFPS
     }
 
-    private func configureSession(ultraWide: Bool) {
+    private func configureSession(ultraWide: Bool, fps: Int) {
         videoQueue.async {
             self.session.beginConfiguration()
 
@@ -211,9 +235,9 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
 
             self.session.commitConfiguration()
 
-            let configuredFPS = self.configureHighSpeedFormat(for: device)
+            let appliedFPS = self.applyFrameRate(for: device, requestedFPS: fps)
             DispatchQueue.main.async {
-                self.activeFPS = configuredFPS
+                self.activeFPS = appliedFPS
                 self.isTorchOn = false
             }
 
@@ -242,15 +266,15 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         udp.send("CLICK:\(button)")
     }
 
-    func sendScrollDetent(steps: Int) {
-        guard steps != 0 else { return }
+    func sendScrollStep(direction: Int) {
+        guard direction != 0 else { return }
         DispatchQueue.main.async {
             self.wheelDetentGenerator.selectionChanged()
             self.wheelDetentGenerator.prepare()
         }
-        // Negative dy scrolls down on natural drag-up; positive dy scrolls up on drag-down
-        let dy = -steps * 3
-        udp.send("SCROLL:0,\(dy)")
+        let stepAmount = max(1.0, 3.0 * scrollSpeed) * Double(-direction)
+        let formatted = String(format: "%.2f", stepAmount)
+        udp.send("SCROLL:0,\(formatted)")
     }
 
     private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
@@ -269,7 +293,7 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let now = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
-        let dt = lastFrameTimestamp > 0 ? min(max(now - lastFrameTimestamp, 1.0 / 240.0), 0.1) : (1.0 / max(activeFPS, 60.0))
+        let dt = lastFrameTimestamp > 0 ? min(max(now - lastFrameTimestamp, 1.0 / 240.0), 0.1) : (1.0 / Double(max(activeFPS, 30)))
         lastFrameTimestamp = now
 
         guard let prevBuffer = previousPixelBuffer else {
@@ -278,59 +302,74 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         }
 
         let request = VNTranslationalImageRegistrationRequest(targetedCVPixelBuffer: pixelBuffer)
-        request.regionOfInterest = trackingROI
-
-        var filteredDX: Double = 0
-        var filteredDY: Double = 0
-        var mag: Double = 0
 
         do {
             try sequenceHandler.perform([request], on: prevBuffer)
-            if let obs = request.results?.first as? VNImageTranslationAlignmentObservation,
-               obs.confidence > 0.25 {
+            if let obs = request.results?.first as? VNImageTranslationAlignmentObservation {
                 let width = Double(CVPixelBufferGetWidth(pixelBuffer))
                 let height = Double(CVPixelBufferGetHeight(pixelBuffer))
 
-                let rawNormX = min(max(Double(obs.alignmentTransform.tx) / max(width, 1.0), -0.15), 0.15)
-                let rawNormY = min(max(Double(obs.alignmentTransform.ty) / max(height, 1.0), -0.15), 0.15)
+                let normX = Double(obs.alignmentTransform.tx) / max(width, 1.0)
+                let normY = Double(obs.alignmentTransform.ty) / max(height, 1.0)
 
-                var screenDX = -rawNormX
-                var screenDY = rawNormY
+                var screenDX = -normX
+                var screenDY = normY
 
                 if flipX { screenDX = -screenDX }
                 if flipY { screenDY = -screenDY }
 
-                mag = hypot(screenDX, screenDY)
-                if mag >= deadzone {
-                    filteredDX = screenDX
-                    filteredDY = screenDY
-                } else {
-                    mag = 0
+                let mag = hypot(screenDX, screenDY)
+                let filteredDX = mag >= deadzone ? screenDX : 0.0
+                let filteredDY = mag >= deadzone ? screenDY : 0.0
+
+                // Normalized velocity (fraction of frame per second)
+                let speed = mag / dt
+
+                // Dual-zone pointer acceleration curve:
+                // - Slow creep (speed < 0.25): damped to ~0.35x so slow drags stay ultra-precise
+                // - Fast flick (speed >= 0.25): ramps steeply with power curve up to 14x to cross 3 screens in ~2 inches
+                let precisionDamping = min(max(0.32 + (speed / 0.25) * 0.68, 0.32), 1.0)
+                let excessSpeed = max(0.0, speed - 0.22)
+                let flickBoost = 1.0 + acceleration * pow(min(excessSpeed * 2.4, 4.5), 1.85)
+                let effectiveGain = 1400.0 * sensitivity * precisionDamping * flickBoost
+
+                let targetDX = filteredDX * effectiveGain
+                let targetDY = filteredDY * effectiveGain
+
+                // Bypass smoothing lag during fast flicks; keep gentle smoothing on slow drags
+                let dynamicAlpha = speed > 0.45 ? 0.92 : min(max(smoothing, 0.12), 0.85)
+                smoothDX = dynamicAlpha * targetDX + (1.0 - dynamicAlpha) * smoothDX
+                smoothDY = dynamicAlpha * targetDY + (1.0 - dynamicAlpha) * smoothDY
+
+                if filteredDX == 0 && filteredDY == 0 {
+                    smoothDX *= 0.3
+                    smoothDY *= 0.3
+                    if abs(smoothDX) < 0.1 { smoothDX = 0 }
+                    if abs(smoothDY) < 0.1 { smoothDY = 0 }
+                }
+
+                // Accumulate sub-pixel movement so slow drags glide smoothly without stalling
+                remainderX += smoothDX
+                remainderY += smoothDY
+
+                let sendX = abs(remainderX) >= 0.35 ? remainderX : 0.0
+                let sendY = abs(remainderY) >= 0.35 ? remainderY : 0.0
+
+                if sendX != 0 { remainderX = 0 }
+                if sendY != 0 { remainderY = 0 }
+
+                DispatchQueue.main.async {
+                    self.lastDeltaText = String(format: "dx: %.2f  dy: %.2f", sendX, sendY)
+                }
+
+                if isConnected && (sendX != 0 || sendY != 0) {
+                    let sx = String(format: "%.2f", sendX)
+                    let sy = String(format: "%.2f", sendY)
+                    udp.send("MOVE:\(sx),\(sy)")
                 }
             }
         } catch {
-            // Leave filteredDX/DY at zero on failed registration frames
-        }
-
-        if filteredDX == 0 && filteredDY == 0 {
-            smoothDX = 0
-            smoothDY = 0
-        } else {
-            let speed = mag / dt
-            let accelBoost = 1.0 + acceleration * min(speed * 0.65, 2.2)
-            let gain = 950.0 * sensitivity * accelBoost
-            let rawMoveX = min(max(filteredDX * gain, -85.0), 85.0)
-            let rawMoveY = min(max(filteredDY * gain, -85.0), 85.0)
-
-            let alpha = min(max(0.25 + min(speed * 0.3, 0.45), 0.25), 0.70)
-            smoothDX = alpha * rawMoveX + (1.0 - alpha) * smoothDX
-            smoothDY = alpha * rawMoveY + (1.0 - alpha) * smoothDY
-
-            if isConnected && (abs(smoothDX) >= 0.40 || abs(smoothDY) >= 0.40) {
-                let sx = String(format: "%.2f", smoothDX)
-                let sy = String(format: "%.2f", smoothDY)
-                udp.send("MOVE:\(sx),\(sy)")
-            }
+            // Skip frame if registration fails on low-texture surfaces
         }
 
         previousPixelBuffer = pixelBuffer
@@ -340,22 +379,33 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
 // MARK: - Settings Sheet
 
 struct OptiMouseSettingsView: View {
+    let session: AVCaptureSession
     @Binding var targetIP: String
     @Binding var targetPort: String
     @Binding var useUltraWide: Bool
+    @Binding var targetFPS: Int
     @Binding var flipX: Bool
     @Binding var flipY: Bool
     @Binding var sensitivity: Double
     @Binding var acceleration: Double
+    @Binding var smoothing: Double
+    @Binding var deadzone: Double
+    @Binding var scrollSpeed: Double
 
     let onApply: () -> Void
-    let onLensChange: (Bool) -> Void
+    let onCameraChange: (Bool, Int) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("Camera View (Diagnostic)") {
+                    SettingsCameraPreview(session: session)
+                        .frame(height: 160)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+
                 Section("Connection (UDP)") {
                     TextField("Target IP", text: $targetIP)
                         .keyboardType(.decimalPad)
@@ -363,29 +413,54 @@ struct OptiMouseSettingsView: View {
                         .keyboardType(.numberPad)
                 }
 
-                Section("Camera & Axes") {
+                Section("Lens, Frame Rate & Axes") {
                     Picker("Lens", selection: $useUltraWide) {
                         Text("0.5x Ultra Wide").tag(true)
                         Text("1x Main").tag(false)
                     }
                     .pickerStyle(.segmented)
-                    .onChange(of: useUltraWide) { _, newValue in
-                        onLensChange(newValue)
+                    .onChange(of: useUltraWide) { _, newLens in
+                        onCameraChange(newLens, targetFPS)
+                    }
+
+                    Picker("Frame Rate", selection: $targetFPS) {
+                        Text("30 FPS").tag(30)
+                        Text("60 FPS").tag(60)
+                        Text("120 FPS").tag(120)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: targetFPS) { _, newFPS in
+                        onCameraChange(useUltraWide, newFPS)
                     }
 
                     Toggle("Flip X Axis", isOn: $flipX)
                     Toggle("Flip Y Axis", isOn: $flipY)
                 }
 
-                Section("Tracking Tuning") {
+                Section("Manual Tuning") {
                     VStack(alignment: .leading) {
-                        Text("Sensitivity: \(sensitivity, specifier: "%.1f")x")
-                        Slider(value: $sensitivity, in: 0.4...3.5, step: 0.1)
+                        Text("Base Sensitivity (Slow Precision): \(sensitivity, specifier: "%.1f")x")
+                        Slider(value: $sensitivity, in: 0.4...4.0, step: 0.1)
                     }
 
                     VStack(alignment: .leading) {
-                        Text("Flick Acceleration: \(acceleration, specifier: "%.2f")")
-                        Slider(value: $acceleration, in: 0.0...1.5, step: 0.05)
+                        Text("Fast Flick Boost (3-TV Sweep): \(acceleration, specifier: "%.2f")")
+                        Slider(value: $acceleration, in: 0.0...3.0, step: 0.05)
+                    }
+
+                    VStack(alignment: .leading) {
+                        Text("Slow-Move Smoothing: \(smoothing, specifier: "%.2f")")
+                        Slider(value: $smoothing, in: 0.1...0.95, step: 0.05)
+                    }
+
+                    VStack(alignment: .leading) {
+                        Text("Deadzone: \(deadzone, specifier: "%.4f")")
+                        Slider(value: $deadzone, in: 0.0...0.005, step: 0.0002)
+                    }
+
+                    VStack(alignment: .leading) {
+                        Text("Scroll Speed: \(scrollSpeed, specifier: "%.1f")x")
+                        Slider(value: $scrollSpeed, in: 0.5...3.0, step: 0.1)
                     }
                 }
             }
@@ -410,21 +485,25 @@ struct ContentView: View {
     @AppStorage("targetIP") private var targetIP = "172.20.10.2"
     @AppStorage("targetPort") private var targetPort = "5005"
     @AppStorage("useUltraWide") private var useUltraWide = true
+    @AppStorage("targetFPS") private var targetFPS = 60
     @AppStorage("flipX") private var flipX = false
     @AppStorage("flipY") private var flipY = false
-    @AppStorage("sensitivity") private var sensitivity = 1.4
-    @AppStorage("acceleration") private var acceleration = 0.45
+    @AppStorage("sensitivity") private var sensitivity = 1.6
+    @AppStorage("acceleration") private var acceleration = 1.4
+    @AppStorage("smoothing") private var smoothing = 0.50
+    @AppStorage("deadzone") private var deadzone = 0.0005
+    @AppStorage("scrollSpeed") private var scrollSpeed = 1.0
 
     @State private var showSettings = false
     @State private var prevDragY: CGFloat = 0
     @State private var scrollAccumulator: CGFloat = 0
-    @State private var wheelVisualOffset: CGFloat = 0
+    @State private var totalWheelTurns: Int = 0
 
-    private let detentStepPoints: CGFloat = 18.0
+    private let detentStepPoints: CGFloat = 16.0
 
     var body: some View {
         VStack(spacing: 14) {
-            // Top bar: Connect, Status, Light, and Settings Menu trigger
+            // Top bar: Connect, Status, Light, and Settings
             HStack(spacing: 10) {
                 Button(tracker.isConnected ? "Disconnect" : "Connect") {
                     applySettingsToTracker()
@@ -440,7 +519,7 @@ struct ContentView: View {
                     Text(tracker.isConnected ? "Connected" : "Disconnected")
                         .font(.subheadline.bold())
                         .foregroundStyle(tracker.isConnected ? .green : .secondary)
-                    Text("\(targetIP):\(targetPort) • \(Int(tracker.activeFPS)) FPS")
+                    Text("\(targetIP):\(targetPort) • \(tracker.activeFPS) FPS")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -464,12 +543,12 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
             }
 
-            // Main Ergonomic Mouse Deck: Large Left Click | Tactile Scroll Wheel | Right Click
+            // Equal-Sized Left Click | Endless Tactile Scroll Wheel | Equal-Sized Right Click
             HStack(spacing: 12) {
                 Button {
                     tracker.sendClick("LEFT")
                 } label: {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 8) {
                         Image(systemName: "computermouse.fill")
                             .font(.title2)
                         Text("LEFT CLICK")
@@ -478,9 +557,9 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Center Tactile Scroll Wheel
+                // Endless Scroll Wheel with Tactile Detent Clicks
                 ZStack {
                     RoundedRectangle(cornerRadius: 18)
                         .fill(Color(.secondarySystemBackground))
@@ -489,15 +568,14 @@ struct ContentView: View {
                                 .stroke(Color(.separator), lineWidth: 1)
                         )
 
-                    VStack(spacing: 10) {
-                        ForEach(-5...5, id: \.self) { idx in
+                    VStack(spacing: 12) {
+                        ForEach(-7...7, id: \.self) { idx in
+                            let phase = ((idx + totalWheelTurns) % 4 + 4) % 4
                             Capsule()
-                                .fill(idx == 0 ? Color.accentColor : Color.secondary.opacity(0.45))
-                                .frame(width: idx == 0 ? 34 : 24, height: idx == 0 ? 4 : 3)
+                                .fill(phase == 0 ? Color.accentColor : Color.secondary.opacity(0.45))
+                                .frame(width: phase == 0 ? 34 : 24, height: phase == 0 ? 4 : 3)
                         }
                     }
-                    .offset(y: wheelVisualOffset)
-                    .clipped()
 
                     VStack {
                         Text("SCROLL")
@@ -507,6 +585,10 @@ struct ContentView: View {
                             .background(.ultraThinMaterial)
                             .clipShape(Capsule())
                         Spacer()
+                        Text("\(totalWheelTurns)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.bottom, 8)
                     }
                     .padding(.top, 8)
                 }
@@ -514,69 +596,68 @@ struct ContentView: View {
                 .frame(maxHeight: .infinity)
                 .contentShape(RoundedRectangle(cornerRadius: 18))
                 .gesture(
-                    DragGesture(minimumDistance: 2)
+                    DragGesture(minimumDistance: 1)
                         .onChanged { value in
                             let deltaY = value.translation.height - prevDragY
                             prevDragY = value.translation.height
                             scrollAccumulator += deltaY
 
-                            withAnimation(.interactiveSpring(response: 0.15, dampingFraction: 0.75)) {
-                                wheelVisualOffset = max(-24, min(24, wheelVisualOffset + deltaY * 0.45))
-                            }
-
                             while abs(scrollAccumulator) >= detentStepPoints {
                                 if scrollAccumulator >= detentStepPoints {
-                                    tracker.sendScrollDetent(steps: 1)
+                                    totalWheelTurns += 1
+                                    tracker.sendScrollStep(direction: 1)
                                     scrollAccumulator -= detentStepPoints
                                 } else if scrollAccumulator <= -detentStepPoints {
-                                    tracker.sendScrollDetent(steps: -1)
+                                    totalWheelTurns -= 1
+                                    tracker.sendScrollStep(direction: -1)
                                     scrollAccumulator += detentStepPoints
                                 }
                             }
                         }
                         .onEnded { _ in
                             prevDragY = 0
-                            scrollAccumulator = 0
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                                wheelVisualOffset = 0
-                            }
                         }
                 )
 
                 Button {
                     tracker.sendClick("RIGHT")
                 } label: {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 8) {
                         Image(systemName: "hand.tap.fill")
                             .font(.title2)
                         Text("RIGHT CLICK")
-                            .font(.subheadline.bold())
+                            .font(.headline.bold())
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .frame(width: 96)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxHeight: .infinity)
         }
         .padding()
         .sheet(isPresented: $showSettings) {
             OptiMouseSettingsView(
+                session: tracker.session,
                 targetIP: $targetIP,
                 targetPort: $targetPort,
                 useUltraWide: $useUltraWide,
+                targetFPS: $targetFPS,
                 flipX: $flipX,
                 flipY: $flipY,
                 sensitivity: $sensitivity,
                 acceleration: $acceleration,
+                smoothing: $smoothing,
+                deadzone: $deadzone,
+                scrollSpeed: $scrollSpeed,
                 onApply: {
                     applySettingsToTracker()
                     if tracker.isConnected {
                         tracker.connectUDP()
                     }
                 },
-                onLensChange: { newLens in
-                    tracker.switchLens(ultraWide: newLens)
+                onCameraChange: { newLens, newFPS in
+                    tracker.reconfigureCamera(ultraWide: newLens, fps: newFPS)
                 }
             )
         }
@@ -590,9 +671,13 @@ struct ContentView: View {
         tracker.hostIP = targetIP
         tracker.port = UInt16(targetPort) ?? 5005
         tracker.useUltraWide = useUltraWide
+        tracker.targetFPS = targetFPS
         tracker.flipX = flipX
         tracker.flipY = flipY
         tracker.sensitivity = sensitivity
         tracker.acceleration = acceleration
+        tracker.smoothing = smoothing
+        tracker.deadzone = deadzone
+        tracker.scrollSpeed = scrollSpeed
     }
 }
