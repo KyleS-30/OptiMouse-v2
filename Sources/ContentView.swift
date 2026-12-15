@@ -70,6 +70,7 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
     var port: UInt16 = 5005
     var targetFPS: Int = 60
     var useUltraWide = true
+    var torchBrightness: Double = 0.75
     var flipX = false
     var flipY = false
     var sensitivity: Double = 1.6
@@ -130,7 +131,8 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
             do {
                 try device.lockForConfiguration()
                 if nextState {
-                    try device.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
+                    let level = Float(min(max(self.torchBrightness, 0.05), Double(AVCaptureDevice.maxAvailableTorchLevel)))
+                    try device.setTorchModeOn(level: level)
                 } else {
                     device.torchMode = .off
                 }
@@ -139,6 +141,21 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                     self.isTorchOn = nextState
                 }
                 self.triggerHaptic(.light)
+            } catch {
+                // Ignore torch lock errors
+            }
+        }
+    }
+
+    func setTorchLevel(_ brightness: Double) {
+        torchBrightness = brightness
+        videoQueue.async {
+            guard let device = self.activeDevice, device.hasTorch, device.isTorchActive else { return }
+            do {
+                try device.lockForConfiguration()
+                let level = Float(min(max(brightness, 0.05), Double(AVCaptureDevice.maxAvailableTorchLevel)))
+                try device.setTorchModeOn(level: level)
+                device.unlockForConfiguration()
             } catch {
                 // Ignore torch lock errors
             }
@@ -193,6 +210,7 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
 
     private func configureSession(ultraWide: Bool, fps: Int) {
         videoQueue.async {
+            let wasTorchOn = self.isTorchOn
             self.session.beginConfiguration()
 
             for input in self.session.inputs {
@@ -236,9 +254,26 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
             self.session.commitConfiguration()
 
             let appliedFPS = self.applyFrameRate(for: device, requestedFPS: fps)
+
+            if wasTorchOn, device.hasTorch {
+                do {
+                    try device.lockForConfiguration()
+                    let level = Float(min(max(self.torchBrightness, 0.05), Double(AVCaptureDevice.maxAvailableTorchLevel)))
+                    try device.setTorchModeOn(level: level)
+                    device.unlockForConfiguration()
+                } catch {
+                    DispatchQueue.main.async {
+                        self.isTorchOn = false
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.isTorchOn = false
+                }
+            }
+
             DispatchQueue.main.async {
                 self.activeFPS = appliedFPS
-                self.isTorchOn = false
             }
 
             if !self.session.isRunning {
@@ -322,12 +357,8 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                 let filteredDX = mag >= deadzone ? screenDX : 0.0
                 let filteredDY = mag >= deadzone ? screenDY : 0.0
 
-                // Normalized velocity (fraction of frame per second)
                 let speed = mag / dt
 
-                // Dual-zone pointer acceleration curve:
-                // - Slow creep (speed < 0.25): damped to ~0.35x so slow drags stay ultra-precise
-                // - Fast flick (speed >= 0.25): ramps steeply with power curve up to 14x to cross 3 screens in ~2 inches
                 let precisionDamping = min(max(0.32 + (speed / 0.25) * 0.68, 0.32), 1.0)
                 let excessSpeed = max(0.0, speed - 0.22)
                 let flickBoost = 1.0 + acceleration * pow(min(excessSpeed * 2.4, 4.5), 1.85)
@@ -336,7 +367,6 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                 let targetDX = filteredDX * effectiveGain
                 let targetDY = filteredDY * effectiveGain
 
-                // Bypass smoothing lag during fast flicks; keep gentle smoothing on slow drags
                 let dynamicAlpha = speed > 0.45 ? 0.92 : min(max(smoothing, 0.12), 0.85)
                 smoothDX = dynamicAlpha * targetDX + (1.0 - dynamicAlpha) * smoothDX
                 smoothDY = dynamicAlpha * targetDY + (1.0 - dynamicAlpha) * smoothDY
@@ -348,7 +378,6 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                     if abs(smoothDY) < 0.1 { smoothDY = 0 }
                 }
 
-                // Accumulate sub-pixel movement so slow drags glide smoothly without stalling
                 remainderX += smoothDX
                 remainderY += smoothDY
 
@@ -384,6 +413,7 @@ struct OptiMouseSettingsView: View {
     @Binding var targetPort: String
     @Binding var useUltraWide: Bool
     @Binding var targetFPS: Int
+    @Binding var torchBrightness: Double
     @Binding var flipX: Bool
     @Binding var flipY: Bool
     @Binding var sensitivity: Double
@@ -394,6 +424,7 @@ struct OptiMouseSettingsView: View {
 
     let onApply: () -> Void
     let onCameraChange: (Bool, Int) -> Void
+    let onBrightnessChange: (Double) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -404,6 +435,14 @@ struct OptiMouseSettingsView: View {
                     SettingsCameraPreview(session: session)
                         .frame(height: 160)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    VStack(alignment: .leading) {
+                        Text("Flashlight Brightness: \(Int(torchBrightness * 100))%")
+                        Slider(value: $torchBrightness, in: 0.1...1.0, step: 0.05)
+                            .onChange(of: torchBrightness) { _, newBrightness in
+                                onBrightnessChange(newBrightness)
+                            }
+                    }
                 }
 
                 Section("Connection (UDP)") {
@@ -486,6 +525,7 @@ struct ContentView: View {
     @AppStorage("targetPort") private var targetPort = "5005"
     @AppStorage("useUltraWide") private var useUltraWide = true
     @AppStorage("targetFPS") private var targetFPS = 60
+    @AppStorage("torchBrightness") private var torchBrightness = 0.75
     @AppStorage("flipX") private var flipX = false
     @AppStorage("flipY") private var flipY = false
     @AppStorage("sensitivity") private var sensitivity = 1.6
@@ -527,6 +567,7 @@ struct ContentView: View {
                 Spacer()
 
                 Button {
+                    tracker.torchBrightness = torchBrightness
                     tracker.toggleTorch()
                 } label: {
                     Image(systemName: tracker.isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
@@ -643,6 +684,7 @@ struct ContentView: View {
                 targetPort: $targetPort,
                 useUltraWide: $useUltraWide,
                 targetFPS: $targetFPS,
+                torchBrightness: $torchBrightness,
                 flipX: $flipX,
                 flipY: $flipY,
                 sensitivity: $sensitivity,
@@ -658,6 +700,9 @@ struct ContentView: View {
                 },
                 onCameraChange: { newLens, newFPS in
                     tracker.reconfigureCamera(ultraWide: newLens, fps: newFPS)
+                },
+                onBrightnessChange: { newBrightness in
+                    tracker.setTorchLevel(newBrightness)
                 }
             )
         }
@@ -672,6 +717,7 @@ struct ContentView: View {
         tracker.port = UInt16(targetPort) ?? 5005
         tracker.useUltraWide = useUltraWide
         tracker.targetFPS = targetFPS
+        tracker.torchBrightness = torchBrightness
         tracker.flipX = flipX
         tracker.flipY = flipY
         tracker.sensitivity = sensitivity
