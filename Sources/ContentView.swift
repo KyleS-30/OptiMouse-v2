@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMotion
 import Network
 import SwiftUI
 import UIKit
@@ -8,7 +9,7 @@ import Vision
 
 final class UDPClient {
     private var connection: NWConnection?
-    private let queue = DispatchQueue(label: "optimouse.udp.queue")
+    private let queue = DispatchQueue(label: "optimouse.udp.queue", qos: .userInteractive)
 
     func connect(host: String, port: UInt16) {
         connection?.cancel()
@@ -30,61 +31,42 @@ final class UDPClient {
     }
 }
 
-// MARK: - Camera Preview View
-
-struct CameraPreviewView: UIViewRepresentable {
-    let session: AVCaptureSession
-
-    func makeUIView(context: Context) -> PreviewUIView {
-        let view = PreviewUIView()
-        view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
-        return view
-    }
-
-    func updateUIView(_ uiView: PreviewUIView, context: Context) {
-        uiView.previewLayer.session = session
-        if let conn = uiView.previewLayer.connection, conn.isVideoRotationAngleSupported(90) {
-            conn.videoRotationAngle = 90
-        }
-    }
-
-    final class PreviewUIView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-    }
-}
-
-// MARK: - Single-Dot Optical Tracker
+// MARK: - High-Speed Optical Tracker
 
 final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var isConnected = false
     @Published var statusText = "Disconnected"
-    @Published var trackedPoint = CGPoint(x: 0.5, y: 0.5) // Single center dot in screen space (0...1)
+    @Published var activeFPS: Double = 60
+    @Published var trackedPoint = CGPoint(x: 0.5, y: 0.5)
     @Published var isTorchOn = false
 
-    let session = AVCaptureSession()
+    private let session = AVCaptureSession()
 
     var hostIP = "172.20.10.2"
     var port: UInt16 = 5005
     var useUltraWide = true
     var flipX = false
     var flipY = false
-    var sensitivity: Double = 1.4
-    var acceleration: Double = 0.35
-    var deadzone: Double = 0.0012
-    var smoothing: Double = 0.28
+    var sensitivity: Double = 1.6
+    var acceleration: Double = 0.85
+    var deadzone: Double = 0.0008
 
     private let udp = UDPClient()
-    private let videoQueue = DispatchQueue(label: "optimouse.camera.queue")
+    private let videoQueue = DispatchQueue(label: "optimouse.camera.queue", qos: .userInteractive)
     private let sequenceHandler = VNSequenceRequestHandler()
+    private let motionManager = CMMotionManager()
+
+    // Central 50% ROI cuts Vision processing time by 75% and avoids ultra-wide edge distortion
+    private let trackingROI = CGRect(x: 0.25, y: 0.25, width: 0.50, height: 0.50)
 
     private var previousPixelBuffer: CVPixelBuffer?
     private var smoothDX: Double = 0
     private var smoothDY: Double = 0
     private var activeDevice: AVCaptureDevice?
+    private var lastFrameTimestamp: CFTimeInterval = 0
 
     func startSession() {
+        startGyro()
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             configureSession(ultraWide: useUltraWide)
@@ -101,11 +83,18 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         }
     }
 
+    private func startGyro() {
+        guard motionManager.isGyroAvailable, !motionManager.isGyroActive else { return }
+        motionManager.gyroUpdateInterval = 1.0 / 120.0
+        motionManager.startGyroUpdates()
+    }
+
     func switchLens(ultraWide: Bool) {
         useUltraWide = ultraWide
         previousPixelBuffer = nil
         smoothDX = 0
         smoothDY = 0
+        lastFrameTimestamp = 0
         DispatchQueue.main.async {
             self.trackedPoint = CGPoint(x: 0.5, y: 0.5)
         }
@@ -134,10 +123,62 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         }
     }
 
+    private func configureHighSpeedFormat(for device: AVCaptureDevice) -> Double {
+        var bestFormat: AVCaptureDevice.Format?
+        var bestFPS: Double = 30.0
+
+        for format in device.formats {
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            guard dims.width <= 1920 else { continue }
+            for range in format.videoSupportedFrameRateRanges {
+                if range.maxFrameRate > bestFPS {
+                    bestFPS = range.maxFrameRate
+                    bestFormat = format
+                } else if range.maxFrameRate == bestFPS, let current = bestFormat {
+                    let currentDims = CMVideoFormatDescriptionGetDimensions(current.formatDescription)
+                    if dims.width < currentDims.width {
+                        bestFormat = format
+                    }
+                }
+            }
+        }
+
+        let targetFPS = min(bestFPS, 120.0)
+
+        do {
+            try device.lockForConfiguration()
+            if let bestFormat {
+                device.activeFormat = bestFormat
+                let frameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+                device.activeVideoMinFrameDuration = frameDuration
+                device.activeVideoMaxFrameDuration = frameDuration
+            }
+
+            let minExposure = device.activeFormat.minExposureDuration
+            let maxExposure = device.activeFormat.maxExposureDuration
+            let desiredShutter = CMTime(value: 1, timescale: 500)
+            let clampedShutter = CMTimeClampToRange(
+                desiredShutter,
+                range: CMTimeRange(start: minExposure, end: maxExposure)
+            )
+            if device.isExposureModeSupported(.custom) {
+                device.setExposureModeCustom(duration: clampedShutter, iso: AVCaptureDevice.currentISO, completionHandler: nil)
+            }
+
+            if device.isFocusModeSupported(.locked) {
+                device.focusMode = .locked
+            }
+            device.unlockForConfiguration()
+        } catch {
+            // Fallback to default format if locked configuration is unsupported
+        }
+
+        return targetFPS
+    }
+
     private func configureSession(ultraWide: Bool) {
         videoQueue.async {
             self.session.beginConfiguration()
-            self.session.sessionPreset = .vga640x480
 
             for input in self.session.inputs {
                 self.session.removeInput(input)
@@ -178,9 +219,13 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
             }
 
             self.session.commitConfiguration()
+
+            let configuredFPS = self.configureHighSpeedFormat(for: device)
             DispatchQueue.main.async {
+                self.activeFPS = configuredFPS
                 self.isTorchOn = false
             }
+
             if !self.session.isRunning {
                 self.session.startRunning()
             }
@@ -228,97 +273,81 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
     ) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
+        let now = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+        let dt = lastFrameTimestamp > 0 ? max(now - lastFrameTimestamp, 1.0 / 240.0) : (1.0 / max(activeFPS, 60.0))
+        lastFrameTimestamp = now
+
         guard let prevBuffer = previousPixelBuffer else {
-            previousPixelBuffer = copyPixelBuffer(pixelBuffer)
+            previousPixelBuffer = pixelBuffer
             return
         }
 
         let request = VNTranslationalImageRegistrationRequest(targetedCVPixelBuffer: pixelBuffer)
+        request.regionOfInterest = trackingROI
+
+        var screenDX: Double = 0
+        var screenDY: Double = 0
+        var opticalMatched = false
 
         do {
             try sequenceHandler.perform([request], on: prevBuffer)
-            if let obs = request.results?.first as? VNImageTranslationAlignmentObservation {
+            if let obs = request.results?.first as? VNImageTranslationAlignmentObservation,
+               obs.confidence > 0.15 {
                 let width = Double(CVPixelBufferGetWidth(pixelBuffer))
                 let height = Double(CVPixelBufferGetHeight(pixelBuffer))
 
                 let normX = Double(obs.alignmentTransform.tx) / max(width, 1.0)
                 let normY = Double(obs.alignmentTransform.ty) / max(height, 1.0)
 
-                // Direct mapping: horizontal camera shift -> screen X, vertical camera shift -> screen Y
-                var screenDX = -normX
-                var screenDY = normY
-
-                if flipX { screenDX = -screenDX }
-                if flipY { screenDY = -screenDY }
-
-                let mag = hypot(screenDX, screenDY)
-                let filteredDX = mag >= deadzone ? screenDX : 0.0
-                let filteredDY = mag >= deadzone ? screenDY : 0.0
-
-                // Keep single dot anchored near center with subtle motion response
-                let dotX = min(max(0.5 + filteredDX * 3.0, 0.15), 0.85)
-                let dotY = min(max(0.5 + filteredDY * 3.0, 0.15), 0.85)
-
-                DispatchQueue.main.async {
-                    self.trackedPoint = CGPoint(x: dotX, y: dotY)
-                }
-
-                let speedFactor = 1.0 + acceleration * min(mag * 45.0, 2.5)
-                let scale = 1100.0 * sensitivity * speedFactor
-                let rawMoveX = filteredDX * scale
-                let rawMoveY = filteredDY * scale
-
-                smoothDX = smoothing * rawMoveX + (1.0 - smoothing) * smoothDX
-                smoothDY = smoothing * rawMoveY + (1.0 - smoothing) * smoothDY
-
-                if abs(filteredDX) == 0 && abs(filteredDY) == 0 {
-                    smoothDX *= 0.5
-                    smoothDY *= 0.5
-                }
-
-                if isConnected && (abs(smoothDX) >= 0.35 || abs(smoothDY) >= 0.35) {
-                    let sx = String(format: "%.2f", smoothDX)
-                    let sy = String(format: "%.2f", smoothDY)
-                    udp.send("MOVE:\(sx),\(sy)")
-                }
+                screenDX = -normX
+                screenDY = normY
+                opticalMatched = true
             }
         } catch {
-            // Skip frame if registration fails on low-texture surfaces
+            opticalMatched = false
         }
 
-        previousPixelBuffer = copyPixelBuffer(pixelBuffer)
-    }
-
-    private func copyPixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
-        let width = CVPixelBufferGetWidth(source)
-        let height = CVPixelBufferGetHeight(source)
-        let format = CVPixelBufferGetPixelFormatType(source)
-        var copy: CVPixelBuffer?
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            width,
-            height,
-            format,
-            nil,
-            &copy
-        )
-        guard status == kCVReturnSuccess, let dst = copy else { return nil }
-        CVPixelBufferLockBaseAddress(source, .readOnly)
-        CVPixelBufferLockBaseAddress(dst, [])
-        let planeCount = CVPixelBufferGetPlaneCount(source)
-        if planeCount > 0 {
-            for p in 0..<planeCount {
-                if let srcBase = CVPixelBufferGetBaseAddressOfPlane(source, p),
-                   let dstBase = CVPixelBufferGetBaseAddressOfPlane(dst, p) {
-                    let bpr = CVPixelBufferGetBytesPerRowOfPlane(source, p)
-                    let h = CVPixelBufferGetHeightOfPlane(source, p)
-                    memcpy(dstBase, srcBase, bpr * h)
-                }
-            }
+        if !opticalMatched, let gyro = motionManager.gyroData?.rotationRate {
+            screenDX = -gyro.y * dt * 0.18
+            screenDY = -gyro.x * dt * 0.18
         }
-        CVPixelBufferUnlockBaseAddress(dst, [])
-        CVPixelBufferUnlockBaseAddress(source, .readOnly)
-        return dst
+
+        if flipX { screenDX = -screenDX }
+        if flipY { screenDY = -screenDY }
+
+        let mag = hypot(screenDX, screenDY)
+        let filteredDX = mag >= deadzone ? screenDX : 0.0
+        let filteredDY = mag >= deadzone ? screenDY : 0.0
+
+        let dotX = min(max(0.5 + filteredDX * 3.5, 0.15), 0.85)
+        let dotY = min(max(0.5 + filteredDY * 3.5, 0.15), 0.85)
+
+        DispatchQueue.main.async {
+            self.trackedPoint = CGPoint(x: dotX, y: dotY)
+        }
+
+        let velocity = mag / dt
+        let accelBoost = 1.0 + acceleration * pow(min(velocity * 2.2, 6.0), 1.45)
+        let baseGain = 1550.0 * sensitivity * accelBoost
+        let rawMoveX = filteredDX * baseGain
+        let rawMoveY = filteredDY * baseGain
+
+        let dynamicSmoothing = min(max(0.22 + velocity * 1.4, 0.22), 0.92)
+        smoothDX = dynamicSmoothing * rawMoveX + (1.0 - dynamicSmoothing) * smoothDX
+        smoothDY = dynamicSmoothing * rawMoveY + (1.0 - dynamicSmoothing) * smoothDY
+
+        if abs(filteredDX) == 0 && abs(filteredDY) == 0 {
+            smoothDX *= 0.35
+            smoothDY *= 0.35
+        }
+
+        if isConnected && (abs(smoothDX) >= 0.30 || abs(smoothDY) >= 0.30) {
+            let sx = String(format: "%.2f", smoothDX)
+            let sy = String(format: "%.2f", smoothDY)
+            udp.send("MOVE:\(sx),\(sy)")
+        }
+
+        previousPixelBuffer = pixelBuffer
     }
 }
 
@@ -331,8 +360,8 @@ struct ContentView: View {
     @AppStorage("useUltraWide") private var useUltraWide = true
     @AppStorage("flipX") private var flipX = false
     @AppStorage("flipY") private var flipY = false
-    @AppStorage("sensitivity") private var sensitivity = 1.4
-    @AppStorage("acceleration") private var acceleration = 0.35
+    @AppStorage("sensitivity") private var sensitivity = 1.6
+    @AppStorage("acceleration") private var acceleration = 0.85
 
     @State private var lastScrollDrag: CGFloat = 0
 
@@ -341,6 +370,12 @@ struct ContentView: View {
             HStack {
                 Text("OptiMouse v2")
                     .font(.title2.bold())
+                Text("\(Int(tracker.activeFPS)) FPS")
+                    .font(.caption.monospacedDigit())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.18))
+                    .clipShape(Capsule())
                 Spacer()
                 Button {
                     tracker.toggleTorch()
@@ -401,20 +436,20 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Sensitivity: \(sensitivity, specifier: "%.1f")x")
                     .font(.caption)
-                Slider(value: $sensitivity, in: 0.4...3.0, step: 0.1)
+                Slider(value: $sensitivity, in: 0.4...3.5, step: 0.1)
                     .onChange(of: sensitivity) { _, v in tracker.sensitivity = v }
 
-                Text("Acceleration: \(acceleration, specifier: "%.2f")")
+                Text("Flick Acceleration: \(acceleration, specifier: "%.2f")")
                     .font(.caption)
-                Slider(value: $acceleration, in: 0.0...1.5, step: 0.05)
+                Slider(value: $acceleration, in: 0.0...2.0, step: 0.05)
                     .onChange(of: acceleration) { _, v in tracker.acceleration = v }
             }
 
-            // Live Camera Feed + Single Center Dot
+            // Headless Tracking Telemetry Pad (no live camera feed)
             ZStack {
-                CameraPreviewView(session: tracker.session)
-                    .frame(height: 140)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(.secondarySystemBackground))
+                    .frame(height: 110)
 
                 GeometryReader { geo in
                     Circle()
@@ -425,13 +460,13 @@ struct ContentView: View {
                             y: tracker.trackedPoint.y * geo.size.height
                         )
                 }
-                .frame(height: 140)
+                .frame(height: 110)
             }
 
             // Dedicated Scroll Pad
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color(.tertiarySystemFill))
-                .frame(height: 75)
+                .frame(height: 85)
                 .overlay(Text("Drag Vertically to Scroll").font(.footnote).foregroundStyle(.secondary))
                 .gesture(
                     DragGesture()
@@ -453,13 +488,13 @@ struct ContentView: View {
                     tracker.sendClick("LEFT")
                 }
                 .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity, minHeight: 50)
+                .frame(maxWidth: .infinity, minHeight: 54)
 
                 Button("Right Click") {
                     tracker.sendClick("RIGHT")
                 }
                 .buttonStyle(.bordered)
-                .frame(maxWidth: .infinity, minHeight: 50)
+                .frame(maxWidth: .infinity, minHeight: 54)
             }
         }
         .padding()
