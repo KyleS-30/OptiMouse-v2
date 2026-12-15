@@ -55,23 +55,23 @@ struct CameraPreviewView: UIViewRepresentable {
     }
 }
 
-// MARK: - Multi-Point Optical Tracker
+// MARK: - Single-Dot Optical Tracker
 
 final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var isConnected = false
     @Published var statusText = "Disconnected"
-    @Published var trackedPoints: [CGPoint] = [] // Screen-space (0...1) overlay points
+    @Published var trackedPoint = CGPoint(x: 0.5, y: 0.5) // Single center dot in screen space (0...1)
     @Published var isTorchOn = false
 
     let session = AVCaptureSession()
 
     var hostIP = "172.20.10.2"
     var port: UInt16 = 5005
-    var useUltraWide = false
+    var useUltraWide = true
     var flipX = false
     var flipY = false
     var sensitivity: Double = 1.4
-    var acceleration: Double = 0.35 // 0.0 = linear, higher = faster flicks
+    var acceleration: Double = 0.35
     var deadzone: Double = 0.0012
     var smoothing: Double = 0.28
 
@@ -80,7 +80,6 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
     private let sequenceHandler = VNSequenceRequestHandler()
 
     private var previousPixelBuffer: CVPixelBuffer?
-    private var currentPoints: [CGPoint] = []
     private var smoothDX: Double = 0
     private var smoothDY: Double = 0
     private var activeDevice: AVCaptureDevice?
@@ -105,9 +104,11 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
     func switchLens(ultraWide: Bool) {
         useUltraWide = ultraWide
         previousPixelBuffer = nil
-        currentPoints = []
         smoothDX = 0
         smoothDY = 0
+        DispatchQueue.main.async {
+            self.trackedPoint = CGPoint(x: 0.5, y: 0.5)
+        }
         configureSession(ultraWide: ultraWide)
     }
 
@@ -220,33 +221,12 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
         }
     }
 
-    // Build a 4x4 grid of tracking anchors inside the central 60% of the preview (avoids wide-lens edge warp)
-    private func seedGridPoints() -> [CGPoint] {
-        var pts: [CGPoint] = []
-        let cols = 4
-        let rows = 4
-        let minCoord = 0.20
-        let span = 0.60
-        for r in 0..<rows {
-            for c in 0..<cols {
-                let x = minCoord + span * (Double(c) / Double(cols - 1))
-                let y = minCoord + span * (Double(r) / Double(rows - 1))
-                pts.append(CGPoint(x: x, y: y))
-            }
-        }
-        return pts
-    }
-
     func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-
-        if currentPoints.isEmpty {
-            currentPoints = seedGridPoints()
-        }
 
         guard let prevBuffer = previousPixelBuffer else {
             previousPixelBuffer = copyPixelBuffer(pixelBuffer)
@@ -264,7 +244,6 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                 let normX = Double(obs.alignmentTransform.tx) / max(width, 1.0)
                 let normY = Double(obs.alignmentTransform.ty) / max(height, 1.0)
 
-                // Match screen horizontal (X) and vertical (Y) axes to portrait phone motion
                 var screenDX = -normY
                 var screenDY = -normX
 
@@ -275,23 +254,14 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                 let filteredDX = mag >= deadzone ? screenDX : 0.0
                 let filteredDY = mag >= deadzone ? screenDY : 0.0
 
-                var shifted: [CGPoint] = []
-                for pt in currentPoints {
-                    var nx = pt.x + filteredDX * 2.5
-                    var ny = pt.y + filteredDY * 2.5
-                    if nx < 0.12 || nx > 0.88 || ny < 0.12 || ny > 0.88 {
-                        nx = min(max(0.20 + Double.random(in: 0...0.60), 0.2), 0.8)
-                        ny = min(max(0.20 + Double.random(in: 0...0.60), 0.2), 0.8)
-                    }
-                    shifted.append(CGPoint(x: nx, y: ny))
-                }
-                currentPoints = shifted
+                // Keep single dot anchored near center with subtle motion response
+                let dotX = min(max(0.5 + filteredDX * 3.0, 0.15), 0.85)
+                let dotY = min(max(0.5 + filteredDY * 3.0, 0.15), 0.85)
 
                 DispatchQueue.main.async {
-                    self.trackedPoints = shifted
+                    self.trackedPoint = CGPoint(x: dotX, y: dotY)
                 }
 
-                // Pointer acceleration: boosts faster motion relative to slow, precise movement
                 let speedFactor = 1.0 + acceleration * min(mag * 45.0, 2.5)
                 let scale = 1100.0 * sensitivity * speedFactor
                 let rawMoveX = filteredDX * scale
@@ -357,7 +327,7 @@ struct ContentView: View {
     @StateObject private var tracker = OpticalMouseTracker()
     @AppStorage("targetIP") private var targetIP = "172.20.10.2"
     @AppStorage("targetPort") private var targetPort = "5005"
-    @AppStorage("useUltraWide") private var useUltraWide = false
+    @AppStorage("useUltraWide") private var useUltraWide = true
     @AppStorage("flipX") private var flipX = false
     @AppStorage("flipY") private var flipY = false
     @AppStorage("sensitivity") private var sensitivity = 1.4
@@ -411,8 +381,8 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
 
                 Picker("Lens", selection: $useUltraWide) {
-                    Text("1x Main").tag(false)
                     Text("0.5x Ultra Wide").tag(true)
+                    Text("1x Main").tag(false)
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: useUltraWide) { _, newValue in
@@ -439,22 +409,20 @@ struct ContentView: View {
                     .onChange(of: acceleration) { _, v in tracker.acceleration = v }
             }
 
-            // Live Camera Feed + Multi-Point Overlay
+            // Live Camera Feed + Single Center Dot
             ZStack {
                 CameraPreviewView(session: tracker.session)
                     .frame(height: 140)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
 
                 GeometryReader { geo in
-                    ForEach(Array(tracker.trackedPoints.enumerated()), id: \.offset) { _, pt in
-                        Circle()
-                            .fill(.green)
-                            .frame(width: 8, height: 8)
-                            .position(
-                                x: pt.x * geo.size.width,
-                                y: pt.y * geo.size.height
-                            )
-                    }
+                    Circle()
+                        .fill(.green)
+                        .frame(width: 10, height: 10)
+                        .position(
+                            x: tracker.trackedPoint.x * geo.size.width,
+                            y: tracker.trackedPoint.y * geo.size.height
+                        )
                 }
                 .frame(height: 140)
             }
