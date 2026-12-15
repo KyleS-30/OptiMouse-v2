@@ -1,0 +1,39 @@
+name: Build OptiMouse IPA
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build unsigned iOS app
+        run: |
+          mkdir -p build/Payload
+          xcodebuild \
+            -project OptiMouse.xcodeproj \
+            -scheme OptiMouse \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+          APP_PATH=$(find build/DerivedData -name "OptiMouse.app" -type d | head -n 1)
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -r OptiMouse.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OptiMouse-IPA
+          path: build/OptiMouse.ipa
