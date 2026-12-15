@@ -244,8 +244,9 @@ final class OpticalMouseTracker: NSObject, ObservableObject, AVCaptureVideoDataO
                 let normX = Double(obs.alignmentTransform.tx) / max(width, 1.0)
                 let normY = Double(obs.alignmentTransform.ty) / max(height, 1.0)
 
-                var screenDX = -normY
-                var screenDY = -normX
+                // Direct mapping: horizontal camera shift -> screen X, vertical camera shift -> screen Y
+                var screenDX = -normX
+                var screenDY = normY
 
                 if flipX { screenDX = -screenDX }
                 if flipY { screenDY = -screenDY }
